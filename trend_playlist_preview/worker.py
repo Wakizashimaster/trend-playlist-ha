@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,7 @@ ROOT = Path("/opt/trend")
 # Make those modules importable by the read-only /playlist handler.
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import review_policy as policy
 DATA = Path("/config")
 REPORT = DATA / "ha_preview_status.json"
 os.environ["TREND_PLAYLIST_DATA"] = str(DATA)
@@ -30,6 +32,7 @@ else:
     os.environ.pop("TREND_PLAYLIST_MANUAL_REMOVALS", None)
     os.environ.pop("TREND_PLAYLIST_REFILL", None)
 lock = threading.Lock()
+request_lock = threading.Lock()
 state = {"running": False, "last_run": None, "ok": None, "message": "Not run yet"}
 if REPORT.exists():
     try:
@@ -42,16 +45,26 @@ state["running"] = False
 def run_preview():
     if not lock.acquire(blocking=False):
         return False
+    request_lock.acquire()
     state["running"] = True
-    (DATA / "phone_candidate_pool.csv").unlink(missing_ok=True)
-    (DATA / "phone_baseline_tracks.json").unlink(missing_ok=True)
+    state["ok"] = False
+    state["preview_run_id"] = uuid.uuid4().hex
     try:
+        (DATA / "phone_preview_plan.json").unlink(missing_ok=True)
+        (DATA / "phone_candidate_pool.csv").unlink(missing_ok=True)
+        (DATA / "phone_baseline_tracks.json").unlink(missing_ok=True)
         result = subprocess.run([sys.executable, str(ROOT / "auto_refresh.py"), "--preview"],
-            cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True, timeout=7200)
+            cwd=ROOT, env={**os.environ, "TREND_PLAYLIST_PREVIEW_RUN": state["preview_run_id"]},
+            capture_output=True, text=True, timeout=7200)
         state.update(last_run=datetime.now(ZoneInfo("Europe/London")).isoformat(),
             ok=result.returncode == 0, message=(result.stdout + "\n" + result.stderr)[-5000:])
         state["preview_result_at"] = state["last_run"]
         state["preview_result"] = "success" if result.returncode == 0 else "failed"
+        if result.returncode == 0:
+            preview = policy.load_preview(DATA, "ac2a24f5-a386-40cb-a637-ad9f89f32622", state["preview_run_id"])
+            safety = policy.assess_plan(preview["original_ids"], preview["proposed_ids"])
+            if not safety["normal_limits_passed"]:
+                state["preview_result"] = "review_required"
         REPORT.write_text(json.dumps({k:v for k,v in state.items() if k != "running"}, indent=2))
     except Exception as exc:
         state.update(ok=False, message=str(exc), last_run=datetime.now(ZoneInfo("Europe/London")).isoformat())
@@ -60,12 +73,14 @@ def run_preview():
         REPORT.write_text(json.dumps({k:v for k,v in state.items() if k != "running"}, indent=2))
     finally:
         state["running"] = False
+        request_lock.release()
         lock.release()
     return True
 
 def run_publish(plan):
     if not lock.acquire(blocking=False):
         return False
+    request_lock.acquire()
     state["running"] = True
     state["publish_status"] = "running"
     state["publish_started_at"] = datetime.now(ZoneInfo("Europe/London")).isoformat()
@@ -90,11 +105,12 @@ def run_publish(plan):
         REPORT.write_text(json.dumps({k:v for k,v in state.items() if k != "running"}, indent=2))
     finally:
         state["running"] = False
+        request_lock.release()
         lock.release()
     return True
 
 def build_review():
-    """Read-only, named changes from the latest successful preview."""
+    """Review a verified preview, including proposals above the normal limit."""
     import csv
     def rows(filename):
         path = DATA / filename
@@ -106,12 +122,17 @@ def build_review():
         return {"ready": False, "reason": "Manual reconciliation needs recovery"}
     if state.get("running") or state.get("ok") is not True:
         return {"ready": False, "reason": "No completed successful preview"}
+    if not state.get("preview_run_id"):
+        return {"ready": False, "reason": "Run a fresh preview after updating Trendee"}
+    preview = policy.load_preview(DATA, "ac2a24f5-a386-40cb-a637-ad9f89f32622", state["preview_run_id"])
     baseline = json.loads((DATA / "auto_refresh_state.json").read_text())
     original = [str(x) for x in baseline["track_ids"]]
     matches = rows("match_report.csv")
     if not matches or any(row.get("status") != "matched" for row in matches):
         return {"ready": False, "reason": "Matching report incomplete"}
     proposed = [row["tidal_id"] for row in matches]
+    if original != preview["original_ids"] or proposed != preview["proposed_ids"]:
+        return {"ready": False, "reason": "Baseline or proposal changed; run a fresh preview"}
     if len(proposed) != len(set(proposed)):
         return {"ready": False, "reason": "Duplicate TIDAL IDs"}
     old, new = set(original), set(proposed)
@@ -131,7 +152,7 @@ def build_review():
         return {"ready": False, "reason": "Reserve pool missing or mismatched; rerun preview"}
 
     named = lambda row: {"artist": row["artist"], "title": row["title"], "tidal_id": row["tidal_id"]}
-    proposal_id = hashlib.sha256(json.dumps({"run": state["last_run"], "old": original, "new": proposed}, sort_keys=True).encode()).hexdigest()[:20]
+    proposal_id = policy.proposal_id(preview)
     try:
         saved = json.loads((DATA / "phone_review.json").read_text())
     except (OSError, ValueError):
@@ -153,20 +174,21 @@ def build_review():
     # Zeitgeist intent is independent of the main playlist's revised inclusion.
 
     revised_track_ids = [r["tidal_id"] for r in revised]
-    plan_hash = hashlib.sha256(json.dumps(revised_track_ids).encode()).hexdigest()[:20]
+    plan_hash = policy.plan_hash(original, revised_track_ids)
+    safety = policy.assess_plan(original, revised_track_ids)
     approval = saved.get("approval", {}) if saved.get("proposal_id") == proposal_id else {}
-    approved = (approval.get("plan_hash") == plan_hash and
-                approval.get("track_ids") == revised_track_ids and
-                approval.get("mode") in ("custom", "everything"))
+    approved = policy.approval_matches(approval, proposal_id, original, revised_track_ids)
     try:
         preflight = json.loads((DATA / "phone_publish_preflight.json").read_text())
     except (OSError, ValueError):
         preflight = {}
-    preflight_valid = (approved and preflight.get("approval_recorded_at") == approval.get("recorded_at") and
-                       preflight.get("proposal_id") == proposal_id and
-                       preflight.get("plan_hash") == plan_hash and
-                       preflight.get("status") == "preflight_only")
+    try:
+        policy.require_preflight(preflight, approval, proposal_id, original, revised_track_ids)
+        preflight_valid = approved
+    except ValueError:
+        preflight_valid = False
     return {"ready": True, "proposal_id": proposal_id, "decisions": decisions,
+            "safety": safety, "original_track_ids": original,
             "publish_preflight_passed": preflight_valid,
             "publish_preflight_checked_at": preflight.get("checked_at") if preflight_valid else None,
             "plan_hash": plan_hash, "approval_recorded": approved,
@@ -233,6 +255,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(503, {"ready": False, "reason": str(exc)})
         return self.respond(404, {"error": "not found"})
     def do_POST(self):
+        # Serialize review/approval changes and their invalidation. The publisher
+        # revalidates the same files under this lock before invoking TIDAL.
+        if not request_lock.acquire(blocking=False):
+            return self.respond(409, {"error": "another request is running"})
+        try:
+            return self.handle_post()
+        finally:
+            request_lock.release()
+
+    def handle_post(self):
         if not self.authorized():
             return self.respond(401, {"error": "unauthorized"})
         if self.path == "/decision":
@@ -289,13 +321,23 @@ class Handler(BaseHTTPRequestHandler):
                         or payload.get("plan_hash") != review["plan_hash"]):
                     return self.respond(409, {"error": "proposal changed; review again"})
                 mode = payload.get("mode")
-                if mode not in ("custom", "everything"):
+                if mode not in ("custom", "everything", "catch_up"):
                     return self.respond(400, {"error": "invalid mode"})
+                safety = review["safety"]
+                if mode == "catch_up":
+                    if (not safety["catch_up_required"] or
+                            payload.get("confirmation") != policy.CATCH_UP_CONFIRMATION):
+                        return self.respond(409, {"error": "Explicit catch-up confirmation required; retention must pass"})
+                elif not safety["normal_limits_passed"]:
+                    return self.respond(409, {"error": safety["reason"]})
                 if mode == "everything" and review["decisions"]:
                     return self.respond(409, {"error": "Clear individual choices before Approve Everything"})
                 path = DATA / "phone_review.json"
                 record = {"proposal_id": review["proposal_id"], "decisions": review["decisions"],
-                          "approval": {"plan_hash": review["plan_hash"], "mode": mode,
+                          "approval": {"proposal_id": review["proposal_id"],
+                                       "original_ids": review["original_track_ids"],
+                                       "plan_hash": review["plan_hash"], "mode": mode,
+                                       "confirmation": payload.get("confirmation") if mode == "catch_up" else None,
                                        "track_ids": review["revised_track_ids"],
                                        "recorded_at": datetime.now(ZoneInfo("Europe/London")).isoformat(),
                                        "publish_enabled": False}}
@@ -324,6 +366,8 @@ class Handler(BaseHTTPRequestHandler):
                 if approval.get("track_ids") != review["revised_track_ids"]:
                     return self.respond(409, {"error": "Approved track sequence changed"})
                 preflight = json.loads((DATA / "phone_publish_preflight.json").read_text())
+                policy.require_preflight(preflight, approval, review["proposal_id"],
+                                         review["original_track_ids"], review["revised_track_ids"])
                 if (preflight.get("approval_recorded_at") != approval.get("recorded_at") or
                         preflight.get("proposal_id") != review["proposal_id"] or
                         preflight.get("plan_hash") != review["plan_hash"] or
@@ -344,6 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                     if journal.get("proposal_id") == review["proposal_id"]:
                         return self.respond(409, {"error": "This proposal was already published"})
                 plan = {"proposal_id": review["proposal_id"], "playlist_id": "ac2a24f5-a386-40cb-a637-ad9f89f32622",
+                        "plan_hash": review["plan_hash"],
                         "original_ids": original, "proposed_ids": review["revised_track_ids"]}
                 threading.Thread(target=run_publish, args=(plan,), daemon=True).start()
                 return self.respond(202, {"started": True, "message": "Publishing started; monitor preview sensor"})
@@ -376,8 +421,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not proposed or len(set(proposed)) != len(proposed):
                     return self.respond(409, {"error": "Invalid reviewed track sequence"})
                 approval = json.loads((DATA / "phone_review.json").read_text())["approval"]
+                policy.require_publish_approval(approval, review["proposal_id"], original, proposed)
                 record = {"proposal_id": review["proposal_id"], "plan_hash": review["plan_hash"],
                           "approval_recorded_at": approval["recorded_at"],
+                          "approval_mode": approval["mode"],
                           "original_ids": original, "proposed_ids": proposed,
                           "checked_at": datetime.now(ZoneInfo("Europe/London")).isoformat(),
                           "status": "preflight_only", "mutated": False}
@@ -398,3 +445,4 @@ class Handler(BaseHTTPRequestHandler):
 
 threading.Thread(target=scheduler, daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8099), Handler).serve_forever()
+

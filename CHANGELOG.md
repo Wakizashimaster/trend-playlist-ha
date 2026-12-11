@@ -2,6 +2,17 @@
 
 All notable user-facing changes are recorded here. Releases follow semantic versioning where practical. The Home Assistant app and HACS integration should be updated together.
 
+## 0.6.2 — Review blocked proposals and approve one catch-up plan
+
+- Keep validated previews visible when the normal change limits are exceeded.
+- Show named additions/removals, retained-track counts and the reason publishing is blocked.
+- Add typed catch-up approval bound to the exact preview, baseline and ordered track sequence.
+- Keep the normal thresholds and 60% minimum retention; catch-up can override only the change-count limit.
+- Require a fresh live preflight and separate final publish confirmation, and reject reused proposals or pending recovery.
+- Serialize review and approval changes with preview/publish execution and recheck approval in the publisher.
+- Require a fresh preview after upgrading; do not reuse older failed previews or approvals.
+- Add offline pipeline, worker, publisher and sidebar behavior tests. No live TIDAL updates are part of this change.
+
 ## 0.6.1 — Review count reporting correction
 
 - Distinguish retained existing playlist tracks from new reserve selections in the revised-plan summary.
@@ -134,3 +145,4 @@ All notable user-facing changes are recorded here. Releases follow semantic vers
 ## 0.1.4 and earlier
 
 - Preview proposal sensor, source matching, weekly scheduler, protected playlist baseline and initial HACS integration.
+

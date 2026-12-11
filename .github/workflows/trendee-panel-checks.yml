@@ -8,6 +8,8 @@ on:
       - "tests/test_trendee_playlist_contract.py"
       - "tests/test_trendee_playlist_websocket.py"
       - "tests/test_trendee_preview_review_contract.py"
+      - "tests/test_catch_up.py"
+      - "tests/test_catch_up_panel.js"
       - "trend_playlist_preview/**"
       - ".github/workflows/trendee-panel-checks.yml"
   workflow_dispatch:
@@ -38,3 +40,8 @@ jobs:
         run: python -m unittest discover -s tests -p test_trendee_preview_review_contract.py -v
       - name: Offline panel contract
         run: python -m unittest discover -s tests -p test_trendee_panel_contract.py -v
+      - name: Catch-up approval and publish safeguards
+        run: python -m unittest discover -s tests -p test_catch_up.py -v
+      - name: Catch-up panel behavior
+        run: node --test tests/test_catch_up_panel.js
+

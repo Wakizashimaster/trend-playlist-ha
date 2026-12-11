@@ -37,6 +37,27 @@ The live playlist must still match its saved baseline immediately before publish
 - `ok: false` after a successful publish — the old preview was intentionally invalidated; it is **not** a publish failure.
 - `zeitgeist_pending` — recorded intentions only, not a Zeitgeist playlist update.
 
+## Reviewing a catch-up proposal
+
+A preview above the normal change-count limit now remains available for review.
+Its status is **Review required**, rather than an unavailable proposal. Inspect the
+named final additions and removals and adjust individual choices as needed.
+
+Normal approval still enforces the existing limits. For a large but valid plan,
+type **APPROVE THIS CATCH-UP PLAN** and select **Approve this catch-up plan**.
+This records approval only for the displayed baseline and ordered track sequence;
+it does not publish. At least 60% of the existing tracks must remain, including
+for catch-up approval. Retain more tracks if that minimum is not met.
+
+Run **Check publish safety**, then use the separate final publish confirmation
+only after reviewing the exact changes. New previews, altered decisions, changed
+baselines and changed track ordering invalidate earlier approval. An incomplete
+publish continues to block retries until supervised recovery; verified proposals
+cannot be replayed. Normal thresholds and unattended publishing are unchanged.
+
+After installing this repair, run a fresh preview. Existing failed previews are
+not silently marked successful or converted into catch-up approval.
+
 ## Current limitations
 
 - One protected TIDAL playlist; playlist ID is currently configured in the app code.
@@ -73,3 +94,4 @@ For the first test after upgrading, leave the option disabled until you have
 a current backup and a successful normal preview. Enable it and run a manual
 preview without changing the live playlist; check the review before trying a
 single controlled manual removal. Do not publish during this test.
+
