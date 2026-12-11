@@ -16,6 +16,8 @@ class TrendeePanel extends HTMLElement {
     this._publishConfirmOpen = false;
     this._publishConfirmText = "";
     this._publishConfirmPlan = null;
+    this._catchUpConfirmText = "";
+    this._catchUpConfirmPlan = null;
   }
   set hass(value) {
     this._hass = value;
@@ -131,7 +133,20 @@ class TrendeePanel extends HTMLElement {
     this._publishConfirmOpen = false;
     this._publishConfirmText = "";
     this._publishConfirmPlan = null;
+    this._catchUpConfirmText = "";
+    this._catchUpConfirmPlan = null;
     this.render();
+  }
+  async _approveCatchUp() {
+    const review = this._hass?.states?.["sensor.trend_playlist_preview"]?.attributes?.review || {};
+    const plan = review.proposal_id + ":" + review.plan_hash;
+    if (this._catchUpConfirmText !== "APPROVE THIS CATCH-UP PLAN" ||
+        this._catchUpConfirmPlan !== plan || !review.ready ||
+        review.safety?.catch_up_required !== true || this._actionPending ||
+        this._hass?.states?.["sensor.trend_playlist_preview"]?.attributes?.running === true) return;
+    const button = this._entity("button", "Trend Playlist Approve this catch-up plan");
+    this._catchUpConfirmText = "";
+    await this._service("button", "press", button?.[0], "Recording approval for this catch-up plan only…");
   }
   async _commitPublish() {
     const review = this._hass?.states?.["sensor.trend_playlist_preview"]?.attributes?.review || {};
@@ -161,6 +176,12 @@ class TrendeePanel extends HTMLElement {
     const published = a.published_at ? new Date(a.published_at).toLocaleString() : "Not yet published";
     const busy = a.running === true;
     const review = a.review || {};
+    const safety = review.safety || {};
+    const reviewPlan = review.proposal_id + ":" + review.plan_hash;
+    if (this._catchUpConfirmPlan !== reviewPlan) {
+      this._catchUpConfirmText = "";
+      this._catchUpConfirmPlan = reviewPlan;
+    }
     const ready = review.ready === true && !busy;
     const additions = ready && Array.isArray(review.additions) ? review.additions : [];
     const removals = ready && Array.isArray(review.removals) ? review.removals : [];
@@ -226,7 +247,7 @@ class TrendeePanel extends HTMLElement {
         <p>Down with the Kids · Home Assistant control centre</p>
         <div class="grid">
           <section class="card"><div class="label">Worker</div><div class="value">${esc(!state ? "Unavailable" : busy ? "Busy" : "Idle")}</div></section>
-          <section class="card"><div class="label">Latest preview</div><div class="value">${esc(a.preview_result ?? "Not run")}</div></section>
+          <section class="card"><div class="label">Latest preview</div><div class="value">${esc(a.preview_result === "review_required" ? "Review required" : a.preview_result ?? "Not run")}</div></section>
           <section class="card"><div class="label">Publish status</div><div class="value">${esc(a.publish_status ?? "Not published")}</div></section>
           <section class="card"><div class="label">Last verified publish</div><div class="value">${esc(published)}</div></section>
         </div>
@@ -248,16 +269,24 @@ class TrendeePanel extends HTMLElement {
             </div>
             <p>Approval: ${review.approval_recorded ? "recorded" : "not recorded"} · Publish safety check: ${review.publish_preflight_passed ? "passed" : "not passed"}</p>
             <p>Revised plan: ${esc(review.revised_count ?? "?")} tracks · ${esc((review.revised_additions || []).length)} additions · ${esc((review.revised_removals || []).length)} removals · ${esc(review.retained_count ?? 0)} retained tracks · ${esc(review.replacement_count ?? 0)} new reserve selections.</p>
+            <p class="${safety.normal_limits_passed ? "status" : "warning"}">${esc(safety.reason || "Run a fresh preview to check change limits")}. ${esc(safety.retained ?? "?")} existing tracks remain. The normal limits have not changed.</p>
             <details><summary>Inspect final proposed changes before approval or publishing</summary>
               <div class="changes">
                 <div><h3>Final additions</h3><ul>${(review.revised_additions || []).map(t => "<li>" + esc(t.title || t.tidal_id) + " · " + esc(t.artist || "") + "</li>").join("")}</ul></div>
                 <div><h3>Final removals</h3><ul>${(review.revised_removals || []).map(t => "<li>" + esc(t.title || t.tidal_id) + " · " + esc(t.artist || "") + "</li>").join("")}</ul></div>
               </div>
             </details>
+            ${safety.catch_up_required ? `<div class="confirm" role="group" aria-label="Catch-up approval">
+              <h3>Approve this catch-up plan only</h3>
+              <p>Review the final additions and removals above. This approval permits this exact plan to exceed the normal change-count limit. At least 60% of existing tracks must still remain. It does not publish to TIDAL.</p>
+              <p>Type <strong>APPROVE THIS CATCH-UP PLAN</strong> to record approval. A safety check and separate final publish confirmation are still required.</p>
+              <input class="catch-up-text" type="text" autocomplete="off" spellcheck="false" aria-label="Type catch-up approval" value="${esc(this._catchUpConfirmText)}" />
+              <button type="button" class="action approve-catch-up" ${this._actionPending || this._catchUpConfirmText !== "APPROVE THIS CATCH-UP PLAN" || !this._entity("button", "Trend Playlist Approve this catch-up plan") ? "disabled" : ""}>Approve this catch-up plan</button>
+            </div>` : ""}
             <p class="warning">“Block from future proposals” permanently updates the song blocklist immediately. Other review decisions only change this proposal.</p>
             <div class="controls">
-              <button type="button" class="action approve-reviewed" ${this._actionPending || !this._entity("button", "Trend Playlist Approve reviewed proposal") ? "disabled" : ""}>Approve reviewed proposal</button>
-              <button type="button" class="action approve-all" ${this._actionPending || Object.keys(decisions).length || !this._entity("button", "Trend Playlist Approve Everything") ? "disabled" : ""}>Approve everything</button>
+              <button type="button" class="action approve-reviewed" ${this._actionPending || !safety.normal_limits_passed || !this._entity("button", "Trend Playlist Approve reviewed proposal") ? "disabled" : ""}>Approve reviewed proposal</button>
+              <button type="button" class="action approve-all" ${this._actionPending || !safety.normal_limits_passed || Object.keys(decisions).length || !this._entity("button", "Trend Playlist Approve Everything") ? "disabled" : ""}>Approve everything</button>
               <button type="button" class="action preflight" ${this._actionPending || !review.approval_recorded || !this._entity("button", "Trend Playlist check publish safety") ? "disabled" : ""}>Check publish safety</button>
               <button type="button" class="action danger publish-open" ${this._actionPending || !review.approval_recorded || !review.publish_preflight_passed || !review.publish_ready || !this._entity("button", "Trend Playlist Publish approved playlist") ? "disabled" : ""}>Publish approved playlist…</button>
             </div>
@@ -288,6 +317,12 @@ class TrendeePanel extends HTMLElement {
     const wire = (selector, fn) => this.shadowRoot.querySelector(selector)?.addEventListener("click", fn);
     wire(".approve-reviewed", () => this._service("button", "press", this._entity("button", "Trend Playlist Approve reviewed proposal")?.[0], "Recording reviewed approval…"));
     wire(".approve-all", () => this._service("button", "press", this._entity("button", "Trend Playlist Approve Everything")?.[0], "Recording approval for everything…"));
+    wire(".approve-catch-up", () => this._approveCatchUp());
+    this.shadowRoot.querySelector(".catch-up-text")?.addEventListener("input", (event) => {
+      this._catchUpConfirmText = event.target.value;
+      const button = this.shadowRoot.querySelector(".approve-catch-up");
+      if (button) button.disabled = this._catchUpConfirmText !== "APPROVE THIS CATCH-UP PLAN" || this._actionPending;
+    });
     wire(".preflight", () => this._service("button", "press", this._entity("button", "Trend Playlist check publish safety")?.[0], "Checking live TIDAL baseline without publishing…"));
     wire(".publish-open", () => this._openPublishConfirmation(review));
     wire(".publish-cancel", () => this._cancelPublishConfirmation());
@@ -312,3 +347,4 @@ class TrendeePanel extends HTMLElement {
   }
 }
 if (!customElements.get("trendee-panel")) customElements.define("trendee-panel", TrendeePanel);
+

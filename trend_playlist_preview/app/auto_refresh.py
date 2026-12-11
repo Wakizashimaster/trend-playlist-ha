@@ -13,11 +13,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import trend_playlist as tp
+import review_policy as policy
 
-MIN_TRACKS = 20
+MIN_TRACKS = policy.MIN_TRACKS
 MIN_MARKET_ROWS = 25
-MIN_RETENTION = 0.60
-MAX_CHANGED_FRACTION = 0.50
+MIN_RETENTION = policy.MIN_RETENTION
+MAX_CHANGED_FRACTION = policy.MAX_CHANGED_FRACTION
 STATE = tp.DATA / "auto_refresh_state.json"
 PLAYLIST_ID = "ac2a24f5-a386-40cb-a637-ad9f89f32622"
 
@@ -29,19 +30,15 @@ def run(*args):
         raise RuntimeError(f"{args[0]} failed with exit code {result.returncode}")
 
 
-def verify_plan(previous_ids, new_ids, market_rows):
+def verify_plan(previous_ids, new_ids, market_rows, *, review_only=False):
     if market_rows < MIN_MARKET_ROWS:
         raise RuntimeError(f"Only {market_rows} independently chart-sourced review rows")
-    if len(new_ids) < MIN_TRACKS or len(set(new_ids)) != len(new_ids):
-        raise RuntimeError("Too few or duplicate proposed TIDAL tracks")
-    if not previous_ids:
-        raise RuntimeError("No trusted prior successful automated baseline; bootstrap manually")
-    old, new = set(previous_ids), set(new_ids)
-    if len(old & new) / len(old) < MIN_RETENTION:
+    safety = policy.assess_plan(previous_ids, new_ids)
+    if not review_only and not safety["retention_passed"]:
         raise RuntimeError("Proposed update removes too many existing tracks")
-    if len(old ^ new) / max(len(old), len(new)) > MAX_CHANGED_FRACTION:
+    if not review_only and not safety["normal_limits_passed"]:
         raise RuntimeError("Proposed update changes too many tracks")
-    return {"added": sorted(new - old), "removed": sorted(old - new)}
+    return safety
 
 
 def save_state(data):
@@ -188,6 +185,8 @@ def verify_live_baseline(expected):
 
 
 def main(preview=False):
+    if preview:
+        (tp.DATA / "phone_preview_plan.json").unlink(missing_ok=True)
     if not preview and os.environ.get("TREND_PLAYLIST_AUTO_PUBLISH") != "YES":
         raise RuntimeError("Set TREND_PLAYLIST_AUTO_PUBLISH=YES explicitly to enable unattended writes")
     if not STATE.exists():
@@ -318,10 +317,24 @@ def main(preview=False):
         finally:
             tp.APPROVED.write_bytes(approved_bytes)
             tp.MATCH_REPORT.write_bytes(report_bytes)
-    changes = verify_plan(previous["track_ids"], proposed, market_rows)
+    changes = verify_plan(previous["track_ids"], proposed, market_rows, review_only=preview)
     print(f"Verified changes: +{len(changes['added'])}, -{len(changes['removed'])}", flush=True)
     if preview:
         verify_live_baseline(previous["track_ids"])
+        import uuid
+        # Write only after all source, matching and live-baseline checks pass.
+        # A large change remains reviewable; it is never permission to publish.
+        from manual_exclusions import atomic_write
+        atomic_write(tp.DATA / "phone_preview_plan.json", {
+            "status": "reviewable", "playlist_id": PLAYLIST_ID,
+            "run_id": os.environ.get("TREND_PLAYLIST_PREVIEW_RUN") or uuid.uuid4().hex,
+            "original_ids": previous["track_ids"], "proposed_ids": proposed,
+            "market_rows": market_rows,
+            "match_report_hash": policy.file_hash(tp.MATCH_REPORT),
+            "candidate_pool_hash": policy.file_hash(tp.DATA / "phone_candidate_pool.csv"),
+        })
+        if not changes["normal_limits_passed"]:
+            print("REVIEW REQUIRED: " + changes["reason"], flush=True)
         print("PREVIEW ONLY: no TIDAL playlist changes; local review/approved/match CSVs were refreshed.", flush=True)
         print("Added TIDAL IDs: " + (", ".join(changes["added"]) or "(none)"), flush=True)
         print("Removed TIDAL IDs: " + (", ".join(changes["removed"]) or "(none)"), flush=True)
@@ -414,3 +427,4 @@ if __name__ == "__main__":
     except Exception as exc:
         print(f"SAFE STOP: {exc}", file=sys.stderr)
         sys.exit(1)
+
