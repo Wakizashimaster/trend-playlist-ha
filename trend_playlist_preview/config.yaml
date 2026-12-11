@@ -1,5 +1,5 @@
 name: Trend Playlist
-version: "0.6.1"
+version: "0.6.2"
 slug: trend_playlist_preview
 description: Review UK music trends and explicitly approve guarded in-place TIDAL playlist updates
 arch:
@@ -20,3 +20,4 @@ ports:
   8099/tcp: 8099
 ports_description:
   8099/tcp: Local authenticated preview API
+

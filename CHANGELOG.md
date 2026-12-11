@@ -2,7 +2,7 @@
 
 All notable user-facing changes are recorded here. Releases follow semantic versioning where practical. The Home Assistant app and HACS integration should be updated together.
 
-## Unreleased — Review blocked proposals and approve one catch-up plan
+## 0.6.2 — Review blocked proposals and approve one catch-up plan
 
 - Keep validated previews visible when the normal change limits are exceeded.
 - Show named additions/removals, retained-track counts and the reason publishing is blocked.
